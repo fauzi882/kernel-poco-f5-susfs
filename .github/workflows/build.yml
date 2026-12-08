@@ -1,4 +1,27 @@
-name: Build Custom Kernel (Marble + KSU Next)
+# ============================================================================
+# Custom Kernel Marble (Poco F5 / Redmi Note 12 Turbo)
+# Target ROM : EvolutionX Android 15 (GKI 5.10)
+# Fitur      : KernelSU Next / BakaSU + SuSFS + TCP BBRv3 + KSPP hardening
+#              + Baseband Guard (BBG) + audit kompatibilitas vendor modules
+#
+# Toolchain  : default clang Ubuntu. Melt v5.3 pakai Slim LLVM 23.1.6;
+#              isi TOOLCHAIN_URL di blok env job dengan arsipnya kalau mau
+#              CFI/vendor module paling cocok dengan EvolutionX.
+#
+# Keamanan   : KSPP hardening (stack canary, FORTIFY, usercopy, init_on_alloc,
+#              SLAB freelist, KASLR, W^X, BUG_ON_DATA_CORRUPTION, dll),
+#              SELinux + seccomp + BPF unprivileged-off, LSM Yama/Lockdown,
+#              Baseband Guard (BBG), plus audit CFI/SCS/PAC/BTI/MTE/KASAN
+#              dari defconfig Melt. Profil "strict" nambah init_on_free,
+#              init_stack_all_zero, dan randomize_module_region_full.
+#
+# Catatan BBR:
+#   - Default congestion control = bbr3 (kalau patch BBRv3 berhasil).
+#   - BBR v1 tetap tersedia sebagai fallback.
+#   - Ganti saat runtime: sysctl -w net.ipv4.tcp_congestion_control=bbr3
+# ============================================================================
+
+name: Build Custom Kernel (Marble + BBRv3 + KSU Next)
 
 on:
   workflow_dispatch:
@@ -12,25 +35,6 @@ on:
       defconfig:
         description: "Nama file defconfig (dicari otomatis di arch/arm64/configs)"
         default: "marble_defconfig"
-      enable_susfs:
-        description: "Aktifin SuSFS? (run pertama matiin dulu buat tes build polos)"
-        type: boolean
-        default: true
-      susfs_branch:
-        description: "Branch susfs4ksu (harus cocok sama versi kernel)"
-        default: "gki-android12-5.10"
-      enable_nethunter_wifi:
-        description: "EKSPERIMENTAL: coba patch monitor mode WiFi (qcacld). Injection TIDAK dijamin."
-        type: boolean
-        default: true
-      enable_tweaks:
-        description: "Tambah CPU governor, TCP BBR, USB HID gadget (buat HID attack), Bluetooth config"
-        type: boolean
-        default: true
-      enable_rtl8188eus:
-        description: "Build driver RTL8188EUS (buat adapter eksternal TP-Link TL-WN722N v2/v3) - monitor mode + injection"
-        type: boolean
-        default: true
       root_solution:
         description: "Root solution yang diintegrasi ke kernel"
         type: choice
@@ -38,29 +42,129 @@ on:
           - bakasu
           - ksu-next
         default: ksu-next
-      bakasu_branch:
-        description: "Branch BakaSU (dipakai kalau root_solution=bakasu)"
-        default: "main"
+      enable_susfs:
+        description: "Aktifin SuSFS? (root hiding; butuh patch kernel-side)"
+        type: boolean
+        default: true
+      enable_bbr3:
+        description: "Backport TCP BBRv3 + jadikan default (fallback ke BBR v1 kalau patch gagal)"
+        type: boolean
+        default: true
+      strict_bbr3:
+        description: "Kalau true: build GAGAL saat patch BBRv3 gak cocok (default false = fallback BBR v1)"
+        type: boolean
+        default: false
+      security_profile:
+        description: "Keamanan: balanced (harian) / strict (lebih aman, lebih lambat) / off"
+        type: choice
+        options:
+          - balanced
+          - strict
+          - "off"
+        default: balanced
+      enable_bbg:
+        description: "Baseband Guard (anti-format / proteksi baseband) sebagai LSM"
+        type: boolean
+        default: true
+      extras:
+        description: "Fitur tambahan: all (NH+tweak+RTL) / no_nethunter (tweak+RTL) / no_rtl (NH+tweak) / kernel_only"
+        type: choice
+        options:
+          - all
+          - no_nethunter
+          - no_rtl
+          - kernel_only
+        default: all
 
 jobs:
   build-kernel:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash   # otomatis pakai -e -o pipefail
     env:
-      ZIP_NAME: Marble-${{ inputs.root_solution }}-${{ github.run_number }}.zip
+      # --- Konstanta build (edit di sini kalau perlu, bukan lewat input) ---
+      SUSFS_BRANCH: "gki-android12-5.10"
+      BAKASU_BRANCH: "main"
+      BBG_REF: "main"
+      BBR3_PATCH_COMMIT: "70c394f16d82b0f85a4f07617630d82dde6d203c"
+      # Isi URL arsip toolchain custom (tar.gz/tar.xz/zip), mis. Slim LLVM 23.1.6
+      # yang dipakai Melt v5.3. Kosong = pakai clang Ubuntu.
+      TOOLCHAIN_URL: ""
+      # Isi URL patch keamanan tambahan (mis. backport CVE). Kosong = skip.
+      EXTRA_SECURITY_PATCH_URL: ""
 
     steps:
+      - name: Siapkan metadata build
+        id: meta
+        run: |
+          ROOT="${{ inputs.root_solution }}"
+          if [ "${{ inputs.enable_bbr3 }}" = "true" ]; then BBR_TAG="bbrv3"; else BBR_TAG="bbrv1"; fi
+          case "${{ inputs.security_profile }}" in
+            strict) SEC_TAG="hardened-strict" ;;
+            off)    SEC_TAG="standard" ;;
+            *)      SEC_TAG="hardened" ;;
+          esac
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then SUSFS_TAG="+SUSFS"; else SUSFS_TAG=""; fi
+
+          ZIP_NAME="Marble-${ROOT}-${BBR_TAG}-${SEC_TAG}-${{ github.run_number }}.zip"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "ROOT_SOLUTION=${ROOT}" >> "$GITHUB_ENV"
+          echo "BBR_TAG=${BBR_TAG}" >> "$GITHUB_ENV"
+          echo "SEC_TAG=${SEC_TAG}" >> "$GITHUB_ENV"
+          echo "SUSFS_TAG=${SUSFS_TAG}" >> "$GITHUB_ENV"
+          # default aman: di-override oleh step BBRv3 kalau patch berhasil
+          echo "BBR3_ACTIVE=false" >> "$GITHUB_ENV"
+
+          echo "Build : ${ROOT} ${SUSFS_TAG} / ${BBR_TAG} / ${SEC_TAG}"
+          echo "ZIP   : ${ZIP_NAME}"
+
+      - name: Free disk space (buat LTO + KASAN)
+        run: |
+          # Runner GitHub cuma ~14 GB; build 5.10 + LTO + KASAN gampang kehabisan.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo apt-get clean
+          df -h /
+
       - name: Setup environment
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            git bc bison flex make zip curl cpio rsync xz-utils lz4 lzop \
-            libssl-dev libelf-dev libncurses-dev device-tree-compiler python3 \
+            git bc bison flex make zip unzip file curl cpio rsync xz-utils lz4 lzop zstd \
+            libssl-dev libelf-dev libncurses-dev device-tree-compiler python3 dwarves \
             clang lld llvm gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
           clang --version | head -n1
+
+          # Toolchain custom (opsional). Melt v5.3 pakai Slim LLVM 23.1.6;
+          # kalau punya URL arsipnya, isi TOOLCHAIN_URL di env job biar CFI/vendor
+          # module paling cocok. Kosong = tetap pakai clang Ubuntu di atas.
+          if [ -n "$TOOLCHAIN_URL" ]; then
+            echo "Download toolchain custom: $TOOLCHAIN_URL"
+            mkdir -p "$GITHUB_WORKSPACE/toolchain"
+            curl -fL --retry 4 --retry-all-errors --connect-timeout 30 \
+              "$TOOLCHAIN_URL" -o /tmp/toolchain-archive
+            if file /tmp/toolchain-archive | grep -qi 'zip archive'; then
+              unzip -q /tmp/toolchain-archive -d "$GITHUB_WORKSPACE/toolchain"
+            else
+              tar -xf /tmp/toolchain-archive -C "$GITHUB_WORKSPACE/toolchain"
+            fi
+            CLANG_BIN=$(find "$GITHUB_WORKSPACE/toolchain" -path '*/bin/clang' \( -type f -o -type l \) | head -n1)
+            if [ -z "$CLANG_BIN" ]; then
+              echo "::error::clang gak ketemu di dalam arsip toolchain custom."
+              exit 1
+            fi
+            CLANG_DIR=$(dirname "$CLANG_BIN")
+            export PATH="$CLANG_DIR:$PATH"
+            echo "$CLANG_DIR" >> "$GITHUB_PATH"
+            echo "CUSTOM_TOOLCHAIN_DIR=$(dirname "$CLANG_DIR")" >> "$GITHUB_ENV"
+            echo "Toolchain custom aktif:"
+            clang --version | head -n1
+          else
+            echo "Pakai clang Ubuntu (default)."
+          fi
 
       - name: Clone kernel source
         env:
@@ -68,25 +172,41 @@ jobs:
           KERNEL_BRANCH: ${{ inputs.kernel_branch }}
         run: |
           if [ -n "$KERNEL_BRANCH" ]; then
-            git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel-source
+            git clone --depth=1 --single-branch -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel-source
           else
-            git clone --depth=1 "$KERNEL_REPO" kernel-source
+            git clone --depth=1 --single-branch "$KERNEL_REPO" kernel-source
           fi
 
       - name: Diagnosa source kernel
         working-directory: kernel-source
         run: |
-          echo "=== Versi kernel ==="
+          KVER=$(awk '/^VERSION[[:space:]]*=/{v=$3} /^PATCHLEVEL[[:space:]]*=/{p=$3} END{print v"."p}' Makefile)
+          KSUB=$(awk '/^SUBLEVEL[[:space:]]*=/{print $3}' Makefile)
+          echo "KERNEL_VERSION=${KVER}" >> "$GITHUB_ENV"
+          echo "KERNEL_SUBLEVEL=${KSUB}" >> "$GITHUB_ENV"
+
+          echo "=== Versi kernel: ${KVER}.${KSUB} ==="
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) ' Makefile || true
           git log -1 --format='%h %s (%cd)' || true
           echo "=== Branch yang ada di repo ==="
           git ls-remote --heads origin | sed 's|.*refs/heads/||' | head -n 30 || true
+
           echo "=== Source ini UDAH ada SuSFS / KSU belum? ==="
           grep -rIl -i susfs --exclude-dir=.git --include='*.c' --include='*.h' --include='Kconfig' --include='Makefile' . | head -n 15 || true
           ls -d drivers/kernelsu* 2>/dev/null || echo "(gak ada drivers/kernelsu)"
           grep -rIl 'ksu_handle' --exclude-dir=.git fs kernel drivers/input | head -n 10 || true
-          echo "=== Lokasi defconfig marble ==="
-          find arch/arm64/configs -name '*marble*'
+
+          echo "=== BBRv3 sudah ada di source? ==="
+          grep -n 'TCP_CONG_BBR3' net/ipv4/Kconfig net/ipv4/Makefile 2>/dev/null || echo "(belum ada, nanti dipatch)"
+
+          echo "=== Lokasi defconfig ==="
+          DEF_PATH=$(find arch/arm64/configs -name "${{ inputs.defconfig }}" | head -n1)
+          echo "DEF_PATH=${DEF_PATH:-TIDAK KETEMU}"
+          if [ -n "$DEF_PATH" ]; then
+            echo "=== Baseline keamanan/kompatibilitas di defconfig ==="
+            grep -E '^CONFIG_(SECURITY|SELINUX|SECCOMP|CFI_CLANG|SHADOW_CALL_STACK|LTO_CLANG|HARDENED_USERCOPY|STACKPROTECTOR|FORTIFY_SOURCE|INIT_ON_|SLAB_FREELIST|RANDOMIZE_BASE|BUG_ON_DATA_CORRUPTION|ANDROID_BINDERFS|ANDROID_BINDER_IPC|EROFS_FS|F2FS_FS|MODULES|MODVERSIONS|ARM64_PTR_AUTH|ARM64_BTI|ARM64_MTE|KASAN|KFENCE)' "$DEF_PATH" || true
+          fi
+
           echo "=== Driver WiFi (qcacld) ada di mana? ==="
           find . -maxdepth 3 -iname '*wlan*' -o -iname '*qcacld*' 2>/dev/null | grep -v '^\./\.git' | head -n 10 || true
           WLAN_DIR=$(find . -maxdepth 4 -type d -iname 'qcacld*' 2>/dev/null | head -n1)
@@ -103,31 +223,26 @@ jobs:
         env:
           ENABLE_SUSFS: ${{ inputs.enable_susfs }}
           ROOT_SOLUTION: ${{ inputs.root_solution }}
-          BAKASU_BRANCH: ${{ inputs.bakasu_branch }}
         run: |
           # setup.sh: clone source root solution, bikin symlink drivers/kernelsu,
           # dan otomatis nambah entry ke drivers/Makefile + drivers/Kconfig
           if [ "$ROOT_SOLUTION" = "bakasu" ]; then
-            # BakaSU (dulu ReSukiSU) - turunan KernelSU, katanya udah native SuSFS.
-            # Belum pernah dicoba di proyek ini, jadi nama branch masih tebakan terbaik
-            # (ikutin pola repo serumpun kayak SukiSU-Ultra yang pakai "main").
+            # BakaSU (dulu ReSukiSU) - turunan KernelSU dengan addon SuSFS.
+            # Kernel-side SuSFS tetap harus dipatch di step berikutnya.
             SETUP_URL="https://raw.githubusercontent.com/Baka-SU/BakaSU/$BAKASU_BRANCH/kernel/setup.sh"
             KSU_REF="$BAKASU_BRANCH"
           elif [ "$ENABLE_SUSFS" = "true" ]; then
-            # KSU Next yang udah bawa glue SuSFS sekarang ada di fork pershoot (branch dev-susfs).
-            # Branch lama "next-susfs" di repo KernelSU-Next resmi udah 404, itu penyebab error sebelumnya.
-            # Karena udah bawa SuSFS, patch 10_enable_susfs_for_ksu GAK dipakai.
+            # KSU Next fork pershoot yang udah bawa glue SuSFS (branch dev-susfs).
             SETUP_URL="https://raw.githubusercontent.com/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh"
             KSU_REF="dev-susfs"
           else
-            # Branch "next" di repo KernelSU-Next resmi udah gak ada (sisa: dev, legacy, dll), jadi pakai "dev".
             SETUP_URL="https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh"
             KSU_REF="dev"
           fi
           echo "Pakai root solution: $ROOT_SOLUTION, URL: $SETUP_URL"
           # -f = kalau 404 langsung gagal, dengan pesan jelas, bukan nyoba jalanin halaman error-nya
-          if ! curl -fLsS "$SETUP_URL" -o setup.sh; then
-            echo "::error::setup.sh gak ketemu di $SETUP_URL - kemungkinan nama branch '$KSU_REF' salah. Cek branch yang ada di https://github.com/Baka-SU/BakaSU/branches lalu ganti input bakasu_branch."
+          if ! curl -fLsS --retry 4 --retry-all-errors --connect-timeout 30 "$SETUP_URL" -o setup.sh; then
+            echo "::error::setup.sh gak ketemu di $SETUP_URL - kemungkinan nama branch '$KSU_REF' salah."
             exit 1
           fi
           bash setup.sh "$KSU_REF"
@@ -140,14 +255,12 @@ jobs:
       - name: Patch SuSFS ke kernel
         if: ${{ inputs.enable_susfs }}
         working-directory: kernel-source
-        env:
-          SUSFS_BRANCH: ${{ inputs.susfs_branch }}
         run: |
-          git clone --depth=1 -b "$SUSFS_BRANCH" https://gitlab.com/simonpunk/susfs4ksu.git ../susfs4ksu
+          git clone --depth=1 --single-branch -b "$SUSFS_BRANCH" https://gitlab.com/simonpunk/susfs4ksu.git ../susfs4ksu
           PATCH=$(ls ../susfs4ksu/kernel_patches/50_add_susfs_in_*.patch | head -n1)
           echo "Pakai patch: $PATCH"
 
-          # tes dulu tanpa nyentuh file; kalau ada hunk gagal, langsung stop (gak ditutupin lagi)
+          # tes dulu tanpa nyentuh file; kalau ada hunk gagal, langsung stop
           if ! patch -p1 --dry-run --forward < "$PATCH" > /tmp/dryrun.log 2>&1; then
             echo "=== RINGKASAN: file yang gagal di-patch ==="
             awk '/^checking file/{f=$3} /out of .* hunks? FAILED/{print f": "$0}' /tmp/dryrun.log
@@ -157,7 +270,8 @@ jobs:
             exit 1
           fi
           patch -p1 --forward --no-backup-if-mismatch < "$PATCH"
-          find . -name '*.rej' | grep . && exit 1 || true
+          REJ=$(find . -name '*.rej' -not -path './.git/*' -print -quit)
+          if [ -n "$REJ" ]; then echo "::error::Ada reject file: $REJ"; exit 1; fi
 
           # SuSFS versi baru nyimpen susfs.c / susfs.h di folder terpisah (bukan di dalam patch).
           # cp -n = gak nimpa kalau file-nya ternyata udah dibuat sama patch.
@@ -167,7 +281,7 @@ jobs:
           test -f include/linux/susfs.h || { echo "::error::susfs.h gak ada setelah patch"; exit 1; }
 
       - name: Patch NetHunter WiFi (monitor mode, eksperimental)
-        if: ${{ inputs.enable_nethunter_wifi }}
+        if: ${{ inputs.extras == 'all' || inputs.extras == 'no_rtl' }}
         working-directory: kernel-source
         run: |
           # Sumber: kimocoder/qualcomm_android_monitor_mode (patch dipakai NetHunter resmi
@@ -175,7 +289,7 @@ jobs:
           # punya ini built-in, jadi patch bisa aja "udah diterapkan" / gak relevan.
           # Frame injection TIDAK termasuk di patch ini - itu riset terpisah per-chip,
           # belum ada yang konfirmasi jalan di marble. Jangan dijanjiin ke user.
-          curl -fLsS -o monitor_mode.patch \
+          curl -fLsS --retry 4 --retry-all-errors -o monitor_mode.patch \
             https://github.com/kimocoder/qualcomm_android_monitor_mode/raw/master/files/enable_monitor_mode.patch
 
           if patch -p1 --dry-run --forward < monitor_mode.patch > /tmp/wifi_dryrun.log 2>&1; then
@@ -192,8 +306,132 @@ jobs:
           fi
           rm -f monitor_mode.patch
 
-      - name: Tambah tweak (governor, TCP, USB HID, Bluetooth, keamanan, I/O gaming)
-        if: ${{ inputs.enable_tweaks }}
+      - name: Backport TCP BBRv3 (android12-5.10)
+        if: ${{ inputs.enable_bbr3 }}
+        working-directory: kernel-source
+        env:
+          STRICT_BBR3: ${{ inputs.strict_bbr3 }}
+        run: |
+          set -euo pipefail
+
+          if [ "${KERNEL_VERSION:-}" != "5.10" ]; then
+            echo "::warning title=BBRv3::Patch BBRv3 di workflow ini cuma untuk kernel 5.10 (terdeteksi: ${KERNEL_VERSION:-?}). Skip."
+            echo "BBR3_ACTIVE=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          if grep -q '^config TCP_CONG_BBR3' net/ipv4/Kconfig; then
+            echo "Source sudah punya BBRv3, skip patch."
+            echo "BBR3_ACTIVE=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          TMP=$(mktemp -d)
+          BASE="https://raw.githubusercontent.com/WildKernels/kernel_patches/${BBR3_PATCH_COMMIT}/common/bbrv3"
+          fetch() {
+            curl -fLsS --retry 4 --retry-all-errors --connect-timeout 30 "$1" -o "$2"
+          }
+
+          echo "Download patch BBRv3 dari: $BASE"
+          fetch "$BASE/0001-net-tcp-backport-BBRv3-to-android12-5.10-lts.patch" "$TMP/bbr3-lts.patch" || true
+          fetch "$BASE/0001-net-tcp-backport-BBRv3-to-android12-5.10.patch" "$TMP/bbr3.patch" || true
+          fetch "$BASE/sysctl_add_proc_dou8vec_minmax.patch" "$TMP/sysctl1.patch" || true
+          fetch "$BASE/sysctl_fix_data-races_in_proc_dou8vec_minmax.patch" "$TMP/sysctl2.patch" || true
+
+          apply_patch() {
+            local p="$1"
+            if patch -p1 --dry-run --forward --fuzz=3 < "$p" > "$TMP/dryrun.log" 2>&1; then
+              patch -p1 --forward --fuzz=3 --no-backup-if-mismatch < "$p"
+              return 0
+            fi
+            echo "--- dry-run gagal: $(basename "$p") ---"
+            grep -E 'FAILED|Reversed|can.t find|Skipping' "$TMP/dryrun.log" | head -20 || true
+            return 1
+          }
+
+          # BBRv3 butuh proc_dou8vec_minmax() (API sysctl 5.15+). Kernel 5.10
+          # yang belum punya helper ini dikasih 2 prepatch resmi dari stable.
+          if ! grep -q 'int proc_dou8vec_minmax(' include/linux/sysctl.h 2>/dev/null; then
+            echo "Kernel belum punya proc_dou8vec_minmax(), apply 2 prepatch sysctl..."
+            apply_patch "$TMP/sysctl1.patch" || { echo "::error::prepatch sysctl BBRv3 gagal"; exit 1; }
+            apply_patch "$TMP/sysctl2.patch" || { echo "::error::prepatch sysctl race BBRv3 gagal"; exit 1; }
+          else
+            echo "proc_dou8vec_minmax() sudah ada, skip prepatch."
+          fi
+
+          APPLIED=""
+          if [ -s "$TMP/bbr3-lts.patch" ] && apply_patch "$TMP/bbr3-lts.patch"; then
+            APPLIED="lts"
+          elif [ -s "$TMP/bbr3.patch" ] && apply_patch "$TMP/bbr3.patch"; then
+            APPLIED="monthly"
+          fi
+
+          if [ -z "$APPLIED" ]; then
+            if [ "$STRICT_BBR3" = "true" ]; then
+              echo "::error title=BBRv3::Patch BBRv3 gak cocok sama source ini (strict_bbr3=true)."
+              exit 1
+            fi
+            echo "::warning title=BBRv3::Patch BBRv3 gak cocok, build lanjut pakai BBR v1."
+            echo "BBR3_ACTIVE=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          REJ=$(find . -name '*.rej' -not -path './.git/*' -print -quit)
+          if [ -n "$REJ" ]; then
+            echo "::error::Patch BBRv3 menyisakan reject file: $REJ"
+            exit 1
+          fi
+          test -f net/ipv4/tcp_bbr3.c || { echo "::error::tcp_bbr3.c gak kebentuk"; exit 1; }
+          test -f net/ipv4/tcp_plb.c || { echo "::error::tcp_plb.c gak kebentuk"; exit 1; }
+
+          echo "=== BBRv3 patch BERHASIL dipasang ($APPLIED) ==="
+          git diff --stat | tail -n 20
+          echo "BBR3_ACTIVE=true" >> "$GITHUB_ENV"
+
+      - name: Integrasi Baseband Guard / BBG (anti-format)
+        if: ${{ inputs.enable_bbg }}
+        working-directory: kernel-source
+        run: |
+          set -euo pipefail
+
+          if [ -e security/baseband-guard/Kconfig ]; then
+            echo "BBG sudah terintegrasi, skip."
+            exit 0
+          fi
+
+          curl -fLsS --retry 4 --retry-all-errors --connect-timeout 30 \
+            https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/main/setup.sh -o /tmp/bbg_setup.sh
+
+          if ! sh /tmp/bbg_setup.sh "$BBG_REF"; then
+            echo "::warning::BBG ref '$BBG_REF' gagal, coba ulang pakai branch main..."
+            sh /tmp/bbg_setup.sh --cleanup || true
+            sh /tmp/bbg_setup.sh main
+          fi
+
+          test -e security/baseband-guard/Kconfig || { echo "::error::BBG gagal terintegrasi (Kconfig gak ada)"; exit 1; }
+          grep -n 'config BBG' security/baseband-guard/Kconfig
+          grep -n 'baseband-guard' security/Kconfig security/Makefile
+
+      - name: Patch keamanan tambahan (opsional)
+        if: ${{ env.EXTRA_SECURITY_PATCH_URL != '' }}
+        working-directory: kernel-source
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 4 --retry-all-errors --connect-timeout 30 "$EXTRA_SECURITY_PATCH_URL" -o /tmp/extra-security.patch
+          if patch -p1 --dry-run --forward --fuzz=3 < /tmp/extra-security.patch > /tmp/extra-dry.log 2>&1; then
+            patch -p1 --forward --fuzz=3 --no-backup-if-mismatch < /tmp/extra-security.patch
+            REJ=$(find . -name '*.rej' -not -path './.git/*' -print -quit)
+            if [ -n "$REJ" ]; then echo "::error::Patch tambahan menyisakan reject: $REJ"; exit 1; fi
+            echo "=== Patch keamanan tambahan BERHASIL dipasang ==="
+          else
+            echo "=== RINGKASAN patch keamanan tambahan yang gagal ==="
+            grep -E 'FAILED|Reversed|can.t find|Skipping' /tmp/extra-dry.log | head -30 || true
+            echo "::error::Patch keamanan tambahan gak cocok sama source ini."
+            exit 1
+          fi
+
+      - name: Tambah tweak (governor, TCP variant, USB HID, Bluetooth, I/O gaming)
+        if: ${{ inputs.extras != 'kernel_only' }}
         working-directory: kernel-source
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
@@ -201,53 +439,113 @@ jobs:
           DEF_PATH=$(find arch/arm64/configs -name "$DEFCONFIG" | head -n1)
           test -n "$DEF_PATH" || { echo "::error::defconfig belum ketemu buat ditambah tweak"; exit 1; }
 
-          {
-            echo ""
-            echo "# --- Tweak tambahan ---"
-            # CPU governor: nyalain semua governor umum, biar bisa gonta-ganti runtime
-            # lewat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor (gak ngubah default)
-            echo "CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y"
-            echo "CONFIG_CPU_FREQ_GOV_PERFORMANCE=y"
-            echo "CONFIG_CPU_FREQ_GOV_POWERSAVE=y"
-            echo "CONFIG_CPU_FREQ_GOV_USERSPACE=y"
-            echo "CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y"
-            echo "CONFIG_CPU_FREQ_GOV_ONDEMAND=y"
-            # TCP congestion control tambahan (default tetap apa pun yang dipilih kernel,
-            # tinggal ganti runtime: sysctl net.ipv4.tcp_congestion_control=bbr)
-            echo "CONFIG_TCP_CONG_ADVANCED=y"
-            echo "CONFIG_TCP_CONG_BBR=y"
-            echo "CONFIG_TCP_CONG_WESTWOOD=y"
-            echo "CONFIG_TCP_CONG_HTCP=y"
-            echo "CONFIG_DEFAULT_BBR=y"
-            # USB gadget HID: dasar buat serangan HID/BadUSB (keystroke injection via USB)
-            echo "CONFIG_USB_CONFIGFS=y"
-            echo "CONFIG_USB_CONFIGFS_F_HID=y"
-            echo "CONFIG_HID=y"
-            # Bluetooth: pastiin subsistem inti nyala (chip BT biasanya udah didukung vendor)
-            echo "CONFIG_BT=y"
-            echo "CONFIG_BT_HCIUART=y"
-            # Hardening keamanan tambahan (kebanyakan udah default di GKI, ini mastiin
-            # + nambah yang suka kelewat). Gak ngaruh ke performa secara berasa.
-            echo "CONFIG_STACKPROTECTOR_STRONG=y"
-            echo "CONFIG_FORTIFY_SOURCE=y"
-            echo "CONFIG_HARDENED_USERCOPY=y"
-            echo "CONFIG_SECURITY_DMESG_RESTRICT=y"
-            echo "CONFIG_RANDOMIZE_BASE=y"
-            echo "CONFIG_SLAB_FREELIST_RANDOM=y"
-            echo "CONFIG_SLAB_FREELIST_HARDENED=y"
-            # I/O scheduler tambahan - Kyber bagus buat latensi rendah (kerasa pas gaming/emulator),
-            # BFQ buat multitasking berat. Dua-duanya cuma ditambahin sebagai PILIHAN,
-            # default scheduler kernel gak diubah paksa (biar gak ganggu kestabilan storage).
-            echo "CONFIG_MQ_IOSCHED_KYBER=y"
-            echo "CONFIG_IOSCHED_BFQ=y"
-            echo "CONFIG_MQ_IOSCHED_BFQ=y"
-          } >> "$DEF_PATH"
+          set_cfg() {
+            local key="$1" val="$2"
+            if grep -q "^${key}=" "$DEF_PATH"; then
+              sed -i "s|^${key}=.*|${key}=${val}|" "$DEF_PATH"
+            elif grep -q "^# ${key} is not set" "$DEF_PATH"; then
+              sed -i "s|^# ${key} is not set|${key}=${val}|" "$DEF_PATH"
+            else
+              echo "${key}=${val}" >> "$DEF_PATH"
+            fi
+          }
+
+          # CPU governor: nyalain semua governor umum, biar bisa gonta-ganti runtime
+          # lewat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor (gak ngubah default)
+          for cfg in CPU_FREQ_GOV_SCHEDUTIL CPU_FREQ_GOV_PERFORMANCE \
+                     CPU_FREQ_GOV_POWERSAVE CPU_FREQ_GOV_USERSPACE \
+                     CPU_FREQ_GOV_CONSERVATIVE CPU_FREQ_GOV_ONDEMAND; do
+            set_cfg "CONFIG_$cfg" y
+          done
+
+          # TCP congestion control variants: BBR v1 tetap ada sebagai fallback,
+          # BBRv3 diaktifkan/dipilih di step "Siapin defconfig".
+          for cfg in TCP_CONG_ADVANCED TCP_CONG_CUBIC TCP_CONG_BBR \
+                     TCP_CONG_WESTWOOD TCP_CONG_HTCP NET_SCH_FQ NET_SCH_FQ_CODEL; do
+            set_cfg "CONFIG_$cfg" y
+          done
+
+          # USB gadget HID: dasar buat serangan HID/BadUSB (keystroke injection via USB)
+          set_cfg CONFIG_USB_CONFIGFS y
+          set_cfg CONFIG_USB_CONFIGFS_F_HID y
+          set_cfg CONFIG_HID y
+
+          # Bluetooth: pastiin subsistem inti nyala (chip BT biasanya udah didukung vendor)
+          set_cfg CONFIG_BT y
+          set_cfg CONFIG_BT_HCIUART y
+
+          # I/O scheduler tambahan - Kyber bagus buat latensi rendah (gaming/emulator),
+          # BFQ buat multitasking berat. Cuma ditambahin sebagai PILIHAN.
+          set_cfg CONFIG_MQ_IOSCHED_KYBER y
+          set_cfg CONFIG_IOSCHED_BFQ y
+
+      - name: Security hardening (KSPP + LSM + SELinux + seccomp + BPF)
+        if: ${{ inputs.security_profile != 'off' }}
+        working-directory: kernel-source
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          SECURITY_PROFILE: ${{ inputs.security_profile }}
+        run: |
+          DEF_PATH=$(find arch/arm64/configs -name "$DEFCONFIG" | head -n1)
+          test -n "$DEF_PATH" || { echo "::error::defconfig gak ketemu buat security hardening"; exit 1; }
+
+          set_cfg() {
+            local key="$1" val="$2"
+            if grep -q "^${key}=" "$DEF_PATH"; then
+              sed -i "s|^${key}=.*|${key}=${val}|" "$DEF_PATH"
+            elif grep -q "^# ${key} is not set" "$DEF_PATH"; then
+              sed -i "s|^# ${key} is not set|${key}=${val}|" "$DEF_PATH"
+            else
+              echo "${key}=${val}" >> "$DEF_PATH"
+            fi
+          }
+
+          # ---- KSPP / kernel self-protection (balanced) ----
+          # Dasar memory safety: stack canary kuat, fortify, usercopy, init-on-alloc.
+          for cfg in STACKPROTECTOR STACKPROTECTOR_STRONG FORTIFY_SOURCE \
+                     HARDENED_USERCOPY INIT_ON_ALLOC_DEFAULT_ON \
+                     SLAB_FREELIST_RANDOM SLAB_FREELIST_HARDENED \
+                     SHUFFLE_PAGE_ALLOCATOR RANDOMIZE_BASE \
+                     BUG_ON_DATA_CORRUPTION DEBUG_WX \
+                     STRICT_KERNEL_RWX STRICT_MODULE_RWX \
+                     VMAP_STACK THREAD_INFO_IN_TASK SCHED_STACK_END_CHECK; do
+            set_cfg "CONFIG_$cfg" y
+          done
+
+          # ---- LSM / SELinux / sandboxing ----
+          # SELinux wajib enforcing buat Android 15. Safesetid & lockdown
+          # ditambahin sebagai pertahanan berlapis; Yama buat ptrace scope.
+          for cfg in SECURITY SECURITY_NETWORK SECURITY_SELINUX \
+                     SECURITY_SELINUX_BOOTPARAM SECURITY_SAFESETID \
+                     SECURITY_YAMA SECURITY_LOCKDOWN_LSM \
+                     SECURITY_DMESG_RESTRICT SECCOMP SECCOMP_FILTER \
+                     BPF_JIT_ALWAYS_ON BPF_UNPRIV_DEFAULT_OFF; do
+            set_cfg "CONFIG_$cfg" y
+          done
+
+          # Pastiin fitur yang bisa "mengalah" tetap dimatikan (enforcing).
+          set_cfg CONFIG_CFI_PERMISSIVE n
+          set_cfg CONFIG_SECURITY_SELINUX_DISABLE n
+
+          # ---- Profil strict (opsional, ada biaya performa) ----
+          # init_on_free: pointer/data lama di-free langsung di-nol-kan.
+          # init_stack_all_zero: semua variabel stack di-nol-kan di awal fungsi.
+          # randomize_module_region_full: acak seluruh region module (bukan cuma base).
+          if [ "$SECURITY_PROFILE" = "strict" ]; then
+            set_cfg CONFIG_INIT_ON_FREE_DEFAULT_ON y
+            set_cfg CONFIG_INIT_STACK_ALL_ZERO y
+            set_cfg CONFIG_RANDOMIZE_MODULE_REGION_FULL y
+          fi
+
+          echo "=== Security hardening ditulis ke $DEF_PATH (profil: $SECURITY_PROFILE) ==="
+          grep -E '^CONFIG_(STACKPROTECTOR|FORTIFY_SOURCE|HARDENED_USERCOPY|INIT_ON_|SLAB_FREELIST|RANDOMIZE_BASE|BUG_ON_DATA_CORRUPTION|DEBUG_WX|SECURITY|SECCOMP|BPF_|SCHED_STACK|SHUFFLE_PAGE)' "$DEF_PATH" | tail -n 40 || true
 
       - name: Siapin defconfig
         working-directory: kernel-source
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
           ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+          ENABLE_BBG: ${{ inputs.enable_bbg }}
         run: |
           DEF_PATH=$(find arch/arm64/configs -name "$DEFCONFIG" | head -n1)
           if [ -z "$DEF_PATH" ]; then
@@ -257,20 +555,78 @@ jobs:
           fi
           echo "DEFCONFIG_REL=${DEF_PATH#arch/arm64/configs/}" >> "$GITHUB_ENV"
 
+          set_cfg() {
+            local key="$1" val="$2"
+            if grep -q "^${key}=" "$DEF_PATH"; then
+              sed -i "s|^${key}=.*|${key}=${val}|" "$DEF_PATH"
+            elif grep -q "^# ${key} is not set" "$DEF_PATH"; then
+              sed -i "s|^# ${key} is not set|${key}=${val}|" "$DEF_PATH"
+            else
+              echo "${key}=${val}" >> "$DEF_PATH"
+            fi
+          }
+
           # tanpa ini KSU gak ikut ke-compile sama sekali
-          {
-            echo ""
-            echo "CONFIG_KSU=y"
-          } >> "$DEF_PATH"
+          set_cfg CONFIG_KSU y
           if [ "$ENABLE_SUSFS" = "true" ]; then
-            echo "CONFIG_KSU_SUSFS=y" >> "$DEF_PATH"
+            set_cfg CONFIG_KSU_SUSFS y
+            # Sub-fitur SuSFS: cuma ditulis kalau simbolnya memang ada di versi ini
+            if [ -f drivers/kernelsu/Kconfig ]; then
+              for sym in KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT \
+                         KSU_SUSFS_SUS_MAP KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS; do
+                if grep -q "config $sym" drivers/kernelsu/Kconfig; then
+                  set_cfg "CONFIG_$sym" y
+                fi
+              done
+            fi
+          fi
+
+          # BBR: pilih default bbr3 kalau patch berhasil, kalau nggak tetap bbr v1.
+          set_cfg CONFIG_TCP_CONG_ADVANCED y
+          set_cfg CONFIG_TCP_CONG_CUBIC y
+          set_cfg CONFIG_TCP_CONG_BBR y
+          set_cfg CONFIG_NET_SCH_FQ y
+          if [ "${BBR3_ACTIVE:-false}" = "true" ]; then
+            set_cfg CONFIG_TCP_CONG_BBR3 y
+            set_cfg CONFIG_DEFAULT_BBR3 y
+            set_cfg CONFIG_DEFAULT_TCP_CONG '"bbr3"'
+            echo "Default TCP congestion control: bbr3"
+          else
+            set_cfg CONFIG_DEFAULT_TCP_CONG '"bbr"'
+            echo "Default TCP congestion control: bbr (v1)"
+          fi
+
+          # Baseband Guard: butuh CONFIG_BBG dan entry LSM baseband_guard.
+          if [ "$ENABLE_BBG" = "true" ]; then
+            set_cfg CONFIG_BBG y
+
+            CUR_LSM=$(grep '^CONFIG_LSM=' "$DEF_PATH" | head -n1 | cut -d= -f2- | tr -d '"' || true)
+            if [ -z "$CUR_LSM" ]; then
+              CUR_LSM="lockdown,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf"
+            fi
+            case ",$CUR_LSM," in
+              *,baseband_guard,*) ;;
+              *) CUR_LSM="$CUR_LSM,baseband_guard" ;;
+            esac
+            case ",$CUR_LSM," in
+              *,selinux,*) ;;
+              *) CUR_LSM="$CUR_LSM,selinux" ;;
+            esac
+            set_cfg CONFIG_LSM "\"$CUR_LSM\""
+            echo "CONFIG_LSM=$CUR_LSM"
           fi
 
       - name: Compile kernel
         working-directory: kernel-source
         env:
           ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+          ENABLE_BBG: ${{ inputs.enable_bbg }}
+          SECURITY_HARDENING: ${{ inputs.security_profile != 'off' }}
         run: |
+          echo "=== Toolchain yang dipakai ==="
+          command -v clang || true
+          clang --version | head -n1 || true
+
           # CC harus lewat argumen make (export CC=clang di-override sama Makefile kernel)
           MAKE_ARGS=(
             O=out ARCH=arm64
@@ -288,20 +644,146 @@ jobs:
           grep -E "^CONFIG_KSU" out/.config || true
           grep -q "^CONFIG_KSU=y" out/.config || { echo "::error::CONFIG_KSU gak aktif di .config"; exit 1; }
           if [ "$ENABLE_SUSFS" = "true" ]; then
-            grep -q "^CONFIG_KSU_SUSFS=y" out/.config || { echo "::error::CONFIG_KSU_SUSFS gak aktif (versi KSU Next & SuSFS mungkin gak cocok)"; exit 1; }
+            grep -q "^CONFIG_KSU_SUSFS=y" out/.config || { echo "::error::CONFIG_KSU_SUSFS gak aktif (versi KSU & SuSFS mungkin gak cocok)"; exit 1; }
           fi
 
-          echo "=== Status tweak (info aja, gak bikin build gagal kalau ada yang 'n') ==="
-          grep -E "^CONFIG_(CPU_FREQ_GOV_|TCP_CONG_|DEFAULT_BBR|USB_CONFIGFS|HID=|BT=|BT_HCIUART|STACKPROTECTOR_STRONG|FORTIFY_SOURCE|HARDENED_USERCOPY|SECURITY_DMESG_RESTRICT|RANDOMIZE_BASE|SLAB_FREELIST|MQ_IOSCHED_KYBER|IOSCHED_BFQ)" out/.config || echo "(gak ada satu pun, mungkin enable_tweaks dimatiin atau nama config beda di kernel ini)"
+          echo ""
+          echo "=== Audit keamanan & kompatibilitas EvolutionX Android 15 ==="
+          FAIL=0
+          check_cfg() {
+            local sym="$1" label="$2" mode="${3:-info}"
+            local line
+            line=$(grep -m1 "^${sym}=" out/.config || true)
+            if [ -n "$line" ]; then
+              printf '  [OK]   %-46s %s\n' "$label" "$line"
+            else
+              printf '  [MISS] %-46s (tidak aktif)\n' "$label"
+              if [ "$mode" = "fail" ]; then FAIL=1; fi
+            fi
+          }
 
-          # cuma bangun Image (cukup buat AnyKernel3). Tambahin 'dtbs' di belakang kalau butuh dtb
+          echo "-- Baseline ROM / vendor modules --"
+          check_cfg CONFIG_ANDROID_BINDERFS "BinderFS (Android 15)" fail
+          check_cfg CONFIG_ANDROID_BINDER_IPC "Binder IPC" fail
+          check_cfg CONFIG_EROFS_FS "EROFS (system ROM)" fail
+          check_cfg CONFIG_F2FS_FS "F2FS (data)" info
+          check_cfg CONFIG_MODULES "Loadable modules (vendor)" fail
+          check_cfg CONFIG_MODVERSIONS "Module versioning" info
+          check_cfg CONFIG_SECURITY_SELINUX "SELinux" fail
+          check_cfg CONFIG_SECCOMP_FILTER "Seccomp filter" fail
+
+          echo "-- Root / hiding --"
+          check_cfg CONFIG_KSU "KernelSU" fail
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            check_cfg CONFIG_KSU_SUSFS "SuSFS" fail
+          fi
+          if [ "$ENABLE_BBG" = "true" ]; then
+            check_cfg CONFIG_BBG "Baseband Guard (BBG)" fail
+          fi
+
+          echo "-- TCP BBR --"
+          if [ "${BBR3_ACTIVE:-false}" = "true" ]; then
+            check_cfg CONFIG_TCP_CONG_BBR3 "BBRv3 tersedia" fail
+            if grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr3"$' out/.config; then
+              echo "  [OK]   Default TCP congestion control              bbr3"
+            else
+              echo "  [MISS] Default TCP congestion control bukan bbr3"
+              FAIL=1
+            fi
+          else
+            check_cfg CONFIG_TCP_CONG_BBR "BBR v1 (fallback)" fail
+            grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"$' out/.config \
+              && echo "  [OK]   Default TCP congestion control              bbr" \
+              || echo "  [WARN] Default TCP congestion control bukan bbr"
+          fi
+          check_cfg CONFIG_NET_SCH_FQ "FQ qdisc (pacing BBR)" info
+
+          echo "-- Hardening KSPP --"
+          if [ "$SECURITY_HARDENING" = "true" ]; then
+            check_cfg CONFIG_STACKPROTECTOR_STRONG "Stack protector strong" info
+            check_cfg CONFIG_FORTIFY_SOURCE "FORTIFY_SOURCE" info
+            check_cfg CONFIG_HARDENED_USERCOPY "Hardened usercopy" info
+            check_cfg CONFIG_INIT_ON_ALLOC_DEFAULT_ON "Init on alloc" info
+            check_cfg CONFIG_SLAB_FREELIST_RANDOM "SLAB freelist random" info
+            check_cfg CONFIG_SLAB_FREELIST_HARDENED "SLAB freelist hardened" info
+            check_cfg CONFIG_SHUFFLE_PAGE_ALLOCATOR "Shuffle page allocator" info
+            check_cfg CONFIG_RANDOMIZE_BASE "KASLR" info
+            check_cfg CONFIG_BUG_ON_DATA_CORRUPTION "BUG on data corruption" info
+            check_cfg CONFIG_DEBUG_WX "DEBUG_WX (W^X check)" info
+            check_cfg CONFIG_STRICT_KERNEL_RWX "Strict kernel RWX" info
+            check_cfg CONFIG_STRICT_MODULE_RWX "Strict module RWX" info
+            check_cfg CONFIG_VMAP_STACK "VMAP stack" info
+            check_cfg CONFIG_SCHED_STACK_END_CHECK "Sched stack end check" info
+            check_cfg CONFIG_SECURITY_DMESG_RESTRICT "dmesg restrict" info
+            check_cfg CONFIG_BPF_UNPRIV_DEFAULT_OFF "Unprivileged BPF off" info
+            check_cfg CONFIG_SECURITY_YAMA "Yama LSM" info
+            check_cfg CONFIG_SECURITY_LOCKDOWN_LSM "Lockdown LSM" info
+          else
+            echo "  [SKIP] Hardening dimatikan lewat security_profile=off"
+          fi
+
+          echo "-- CFI / PAC / BTI / MTE (bawaan defconfig, jangan diubah sembarangan) --"
+          check_cfg CONFIG_CFI_CLANG "Control Flow Integrity (CFI)" info
+          check_cfg CONFIG_SHADOW_CALL_STACK "Shadow Call Stack (SCS)" info
+          check_cfg CONFIG_ARM64_PTR_AUTH "Pointer Authentication (PAC)" info
+          check_cfg CONFIG_ARM64_BTI_KERNEL "Branch Target Identification (BTI)" info
+          check_cfg CONFIG_ARM64_MTE "Memory Tagging Extension (MTE)" info
+          check_cfg CONFIG_KASAN_HW_TAGS "KASAN HW tags (MTE)" info
+          check_cfg CONFIG_KFENCE "KFENCE" info
+
+          echo "-- CPU / memory mitigations (tergantung hardware & defconfig) --"
+          check_cfg CONFIG_ARM64_PAN "Privileged Access Never (PAN)" info
+          check_cfg CONFIG_ARM64_EPAN "Enhanced PAN (EPAN)" info
+          check_cfg CONFIG_ARM64_SW_TTBR0_PAN "SW TTBR0 PAN" info
+          check_cfg CONFIG_UNMAP_KERNEL_AT_EL0 "KPTI (unmap kernel at EL0)" info
+          check_cfg CONFIG_ARM64_SSBD "SSB mitigation (SSBD)" info
+          check_cfg CONFIG_ARM64_SSBS "SSB safe (SSBS)" info
+          check_cfg CONFIG_STATIC_USERMODEHELPER "Static usermode helper" info
+          check_cfg CONFIG_STACKPROTECTOR_PER_TASK "Per-task stack canary" info
+          echo "  (MISS di bagian ini biasanya karena hardware/toolchain gak support"
+          echo "   atau vendor sengaja matiin - bukan otomatis build gagal.)"
+          if ! grep -q '^CONFIG_CFI_CLANG=y' out/.config; then
+            echo "::warning title=CFI::CONFIG_CFI_CLANG gak aktif - vendor module EvolutionX bisa gagal load/crash. Cek toolchain clang."
+          fi
+          if grep -q '^CONFIG_CFI_PERMISSIVE=y' out/.config; then
+            echo "::warning title=CFI::CFI permissive aktif (bukan enforcing)."
+          fi
+          if grep -q '^CONFIG_MODULE_SIG_FORCE=y' out/.config; then
+            echo "::warning title=Module Signing::MODULE_SIG_FORCE aktif - module eksternal (8188eu) gak bakal bisa di-insmod."
+          fi
+
+          echo "-- LSM order --"
+          LSM_LINE=$(grep -m1 '^CONFIG_LSM=' out/.config || true)
+          if [ -n "$LSM_LINE" ]; then
+            echo "  $LSM_LINE"
+            if ! echo "$LSM_LINE" | grep -q 'selinux'; then
+              echo "::error::SELinux gak ada di CONFIG_LSM"; FAIL=1
+            fi
+            if [ "$ENABLE_BBG" = "true" ] && ! echo "$LSM_LINE" | grep -q 'baseband_guard'; then
+              echo "::error::baseband_guard gak ada di CONFIG_LSM"; FAIL=1
+            fi
+          else
+            echo "  (CONFIG_LSM gak eksplisit, pakai default Kconfig - SELinux ikut default)"
+            if [ "$ENABLE_BBG" = "true" ]; then
+              echo "::error::BBG butuh CONFIG_LSM eksplisit berisi baseband_guard"; FAIL=1
+            fi
+          fi
+
+          if [ "$FAIL" = "1" ]; then
+            echo "::error::Audit config gagal - build dihentikan sebelum buang waktu compile."
+            exit 1
+          fi
+          echo "=== Audit selesai, semua cek wajib lolos ==="
+          echo ""
+
+          # cuma bangun Image (cukup buat AnyKernel3)
           make -j"$(nproc)" "${MAKE_ARGS[@]}" Image 2>&1 | tee build.log
 
           # siapin Module.symvers dkk biar module di luar tree (rtl8188eus) bisa nebeng build ini
           make "${MAKE_ARGS[@]}" modules_prepare
 
       - name: Build driver RTL8188EUS (adapter eksternal TP-Link)
-        if: ${{ inputs.enable_rtl8188eus }}
+        if: ${{ inputs.extras == 'all' || inputs.extras == 'no_nethunter' }}
         run: |
           # Sumber: aircrack-ng/rtl8188eus - driver resmi komunitas aircrack-ng,
           # satu-satunya yang monitor mode + injection-nya udah TERBUKTI jalan
@@ -309,13 +791,12 @@ jobs:
           # Dibuild sebagai module terpisah (.ko) di LUAR source kernel, numpang
           # Module.symvers dari build Image di atas biar vermagic-nya COCOK persis
           # sama kernel yang bakal diflash (kalau gak cocok, .ko gak mau ke-load).
-          git clone --depth=1 https://github.com/aircrack-ng/rtl8188eus.git rtl8188eus
+          git clone --depth=1 --single-branch https://github.com/aircrack-ng/rtl8188eus.git rtl8188eus
           cd rtl8188eus
 
           # Sejak kernel ~5.9, filp_open/kernel_read dipindah ke "namespace" khusus
           # yang cuma boleh dipake kode filesystem. Driver lama kayak gini belum
           # declare izin pakenya, jadi ke-load tapi GAGAL di-insmod (bukan gagal compile).
-          # Fix umum dipake banyak driver sejenis (rtl8812au, 8814au) buat kernel 5.10+.
           MLFILE=$(grep -rl '^MODULE_LICENSE' . --include='*.c' | head -n1)
           if [ -n "$MLFILE" ]; then
             if ! grep -q 'MODULE_IMPORT_NS' "$MLFILE"; then
@@ -328,15 +809,14 @@ jobs:
 
           KDIR="$GITHUB_WORKSPACE/kernel-source/out"
           # KCFLAGS=-Wno-error: source driver ini lama, masih gaya nulis if((x))
-          # yang dianggap error (bukan cuma warning) sama clang baru. Sama kayak
-          # perlakuan kernel utama di step Compile kernel.
+          # yang dianggap error (bukan cuma warning) sama clang baru.
           if ! make -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
                 CROSS_COMPILE=aarch64-linux-gnu- KSRC="$KDIR" \
                 KCFLAGS=-Wno-error \
                 > /tmp/rtl8188eus_build.log 2>&1; then
             echo "=== Build driver RTL8188EUS GAGAL, 30 baris error terakhir: ==="
             tail -n 30 /tmp/rtl8188eus_build.log
-            echo "::warning::Driver RTL8188EUS gagal dibuild. Kernel utama TETAP lanjut tanpa ini - adapter eksternal belum bisa dipakai, tapi gak ngaruh ke kernel/KSU/SuSFS."
+            echo "::warning::Driver RTL8188EUS gagal dibuild. Kernel utama TETAP lanjut tanpa ini."
             exit 0
           fi
 
@@ -356,13 +836,14 @@ jobs:
           IMG=kernel-source/out/arch/arm64/boot/Image
           test -f "$IMG" || { echo "::error::Image gak kebentuk"; exit 1; }
 
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          git clone --depth=1 --single-branch https://github.com/osm0sis/AnyKernel3.git AnyKernel3
           cp "$IMG" AnyKernel3/Image
           cd AnyKernel3
 
-          # default AnyKernel3 isinya device 'maguro' -> kalau gak diganti, flash pasti ditolak
+          # default AnyKernel3 isinya device 'maguro' -> kalau gak diganti, flash pasti ditolak.
+          # BLOCK=boot: marble naro kernel GKI di partisi boot (bukan vendor_boot).
           sed -i \
-            -e 's|^kernel.string=.*|kernel.string=Custom Kernel Marble (KSU Next)|' \
+            -e "s|^kernel.string=.*|kernel.string=Marble ${ROOT_SOLUTION}${SUSFS_TAG} + ${BBR_TAG} + ${SEC_TAG} (EvolutionX A15)|" \
             -e 's|^do.modules=.*|do.modules=0|' \
             -e 's|^device.name1=.*|device.name1=marble|' \
             -e 's|^device.name2=.*|device.name2=marblein|' \
@@ -380,10 +861,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CustomKernel-Marble-Siap-Flash
-          path: ${{ env.ZIP_NAME }}
+          path: ${{ steps.meta.outputs.zip_name }}
 
       - name: Upload driver RTL8188EUS (kalau berhasil dibuild)
-        if: ${{ inputs.enable_rtl8188eus }}
+        if: ${{ inputs.extras == 'all' || inputs.extras == 'no_nethunter' }}
         uses: actions/upload-artifact@v4
         with:
           name: RTL8188EUS-Module
@@ -395,7 +876,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: kernel-source/build.log
+          path: |
+            kernel-source/build.log
+            kernel-source/out/.config
+            kernel-source/**/*.rej
           if-no-files-found: ignore
-
-          
